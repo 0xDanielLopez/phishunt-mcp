@@ -381,6 +381,25 @@ await test("tools/list returns 11 tools with proper schemas", async () => {
 	}
 });
 
+// Without annotations a client must assume a tool is destructive and not
+// read-only. Only the pure lookups may say readOnlyHint: check_domain and
+// analyze_url can queue an unknown domain (the pipeline fetches it later) and
+// analyze_url_deep fetches the target. If a tool gains or loses such a side
+// effect, change its annotations AND this list in the same commit.
+await test("tools/list: every tool has annotations and only the pure lookups are read-only", async () => {
+	const r = await rpc("tools/list", {});
+	const tools = r.body.result.tools;
+	const notReadOnly = new Set(["check_domain", "analyze_url", "analyze_url_deep"]);
+	for (const t of tools) {
+		const a = t.annotations;
+		assert(a && typeof a === "object", `${t.name}: missing annotations`);
+		assert(typeof a.title === "string" && a.title.length > 3, `${t.name}: missing annotations.title`);
+		assert(a.readOnlyHint === !notReadOnly.has(t.name), `${t.name}: wrong readOnlyHint (${a.readOnlyHint})`);
+		assert(a.openWorldHint === true, `${t.name}: openWorldHint must be true`);
+		if (notReadOnly.has(t.name)) assert(a.destructiveHint === false, `${t.name}: destructiveHint must be false`);
+	}
+});
+
 await test("get_recent_detections 'limit' description advertises the lowered default", async () => {
 	const r = await rpc("tools/list", {});
 	const tool = r.body.result.tools.find((t) => t.name === "get_recent_detections");
