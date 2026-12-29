@@ -1193,6 +1193,137 @@ await test("GET with Accept: */* still returns the JSON discovery body, with Var
 	assert(vary.includes("Accept"), `expected Vary to include Accept, got: "${vary}"`);
 });
 
+// ── MCP 2026-07-28 (per-request _meta, no handshake) ───────────────────────
+console.log("\n## MCP 2026-07-28");
+
+const MODERN = "2026-07-28";
+const META = {
+	"io.modelcontextprotocol/protocolVersion": MODERN,
+	"io.modelcontextprotocol/clientInfo": { name: "phishunt-mcp-test", version: "1" },
+	"io.modelcontextprotocol/clientCapabilities": {},
+};
+// Answers without calling phishunt.io.
+const OFFLINE_CALL = { name: "check_domain", arguments: { domain: [] } };
+
+async function post(body, headers = {}) {
+	const r = await doFetch(URL_ENDPOINT, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify(body),
+	});
+	return { status: r.status, body: await r.json() };
+}
+
+// Sends a well-formed 2026-07-28 request. `headers` overrides or (with null)
+// removes a header, `meta` replaces params._meta (null: none).
+function modern(method, params = {}, { headers = {}, meta = META, id = 7 } = {}) {
+	const h = {
+		Accept: "application/json, text/event-stream",
+		"MCP-Protocol-Version": MODERN,
+		"Mcp-Method": method,
+		...(params.name !== undefined && { "Mcp-Name": params.name }),
+		...headers,
+	};
+	for (const k of Object.keys(h)) if (h[k] === null) delete h[k];
+	return post({ jsonrpc: "2.0", id, method, params: { ...params, _meta: meta ?? undefined } }, h);
+}
+function assertError(r, status, code) {
+	assert(r.status === status && r.body.error?.code === code, `expected HTTP ${status} / ${code}, got ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
+	assert(r.body.id === 7, `error does not echo the id: ${r.body.id}`);
+}
+
+await test("server/discover advertises version, capabilities, identity and instructions", async () => {
+	const r = await modern("server/discover");
+	assert(r.status === 200 && r.body.id === 7, `HTTP ${r.status}`);
+	const d = r.body.result;
+	assert(JSON.stringify(d.supportedVersions) === JSON.stringify([MODERN]), `versions: ${d.supportedVersions}`);
+	assert(d.resultType === "complete", `resultType: ${d.resultType}`);
+	assert(JSON.stringify(d.capabilities) === JSON.stringify({ tools: {} }), `capabilities: ${JSON.stringify(d.capabilities)}`);
+	assert(d._meta?.["io.modelcontextprotocol/serverInfo"]?.name === "phishunt-mcp", "missing serverInfo");
+	assert(d.ttlMs > 0 && d.cacheScope === "public", "missing cache hints");
+	const legacy = await rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+	assert(d.instructions === legacy.body.result.instructions, "instructions differ from initialize");
+});
+
+await test("tools/list carries resultType and cache hints, and the same tools as the handshake era", async () => {
+	const { status, body } = await modern("tools/list");
+	assert(status === 200 && body.result?.resultType === "complete", `HTTP ${status}`);
+	assert(Number.isInteger(body.result.ttlMs) && body.result.cacheScope === "public", "no cache hints");
+	const old = await rpc("tools/list", {});
+	assert(JSON.stringify(body.result.tools) === JSON.stringify(old.body.result.tools), "tools differ");
+	assert(!("resultType" in old.body.result) && !("ttlMs" in old.body.result), "2026-07-28 fields leaked into the old era");
+});
+
+await test("tools/call completes without cache hints", async () => {
+	const { body } = await modern("tools/call", { name: "get_brand_metadata", arguments: { brand: "paypal" } });
+	assert(body.result?.resultType === "complete" && body.result.content?.length > 0, JSON.stringify(body).slice(0, 200));
+	assert(!("ttlMs" in body.result), "tools/call must not carry ttlMs");
+});
+
+await test("missing or contradicting headers -> 400 HeaderMismatch", async () => {
+	for (const headers of [
+		{ "MCP-Protocol-Version": null },
+		{ "MCP-Protocol-Version": "2025-11-25" },
+		{ "Mcp-Method": null },
+		{ "Mcp-Method": "tools/list" },
+		{ "Mcp-Name": null },
+		{ "Mcp-Name": "search_phishings" },
+		{ "Mcp-Name": "=?base64?%%%?=" },
+	]) {
+		assertError(await modern("tools/call", OFFLINE_CALL, { headers }), 400, -32020);
+	}
+});
+
+await test("Mcp-Name in its Base64 form is decoded before comparing", async () => {
+	const encoded = `=?base64?${Buffer.from(OFFLINE_CALL.name).toString("base64")}?=`;
+	// 200 with the tool's own error: the header was accepted.
+	assertError(await modern("tools/call", OFFLINE_CALL, { headers: { "Mcp-Name": encoded } }), 200, -32602);
+});
+
+await test("incomplete _meta -> 400 invalid params", async () => {
+	const { "io.modelcontextprotocol/clientCapabilities": _, ...noCapabilities } = META;
+	assertError(await modern("tools/list", {}, { meta: noCapabilities }), 400, -32602);
+	assertError(await modern("tools/list", {}, { meta: null }), 400, -32602);
+});
+
+await test("unknown version -> 400 with the versions to retry", async () => {
+	const meta = { ...META, "io.modelcontextprotocol/protocolVersion": "2099-01-01" };
+	const r = await modern("tools/list", {}, { meta, headers: { "MCP-Protocol-Version": "2099-01-01" } });
+	assertError(r, 400, -32022);
+	assert(r.body.error.data?.requested === "2099-01-01" && r.body.error.data.supported?.[0] === MODERN, JSON.stringify(r.body.error.data));
+});
+
+await test("methods this revision does not have -> 404, unknown tool -> invalid params", async () => {
+	for (const method of ["initialize", "ping", "resources/list", "constructor"]) assertError(await modern(method), 404, -32601);
+	assertError(await modern("tools/call", { name: "no_such_tool", arguments: {} }), 200, -32602);
+	assertError(await modern({ toString: 1 }, {}, { headers: { "Mcp-Method": "tools/list" } }), 400, -32600);
+});
+
+await test("a batch with a 2026-07-28 request -> 400", async () => {
+	const r = await post([{ jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: META } }]);
+	assert(r.status === 400 && r.body.error?.code === -32600, `HTTP ${r.status}`);
+});
+
+await test("a handshake-era client is served as before, whatever its version header says", async () => {
+	for (const version of ["2025-11-25", "2025-06-18", "draft"]) {
+		const r = await post(
+			{ jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: { progressToken: 1 } } },
+			{ "MCP-Protocol-Version": version, "Mcp-Method": "tools/list" },
+		);
+		assert(r.status === 200 && r.body.result?.tools?.length === 11 && !("resultType" in r.body.result), `${version}: HTTP ${r.status}`);
+	}
+	const params = { protocolVersion: MODERN, capabilities: {}, clientInfo: { name: "t", version: "1" } };
+	const init = await rpc("initialize", params);
+	assert(init.body.result?.protocolVersion === "2025-11-25", `initialize must not negotiate ${MODERN}: ${init.body.result?.protocolVersion}`);
+	assertError(await post({ jsonrpc: "2.0", id: 7, method: "initialize", params }, { "MCP-Protocol-Version": MODERN }), 400, -32020);
+});
+
+await test("CORS preflight lets a browser send the MCP headers", async () => {
+	const r = await doFetch(URL_ENDPOINT, { method: "OPTIONS" });
+	const allowed = (r.headers.get("access-control-allow-headers") ?? "").toLowerCase();
+	for (const h of ["content-type", "mcp-protocol-version", "mcp-method", "mcp-name"]) assert(allowed.includes(h), `${h} not in: ${allowed}`);
+});
+
 // ── Summary ─────────────────────────────────────────────────────────────────
 console.log(`\n${passed} passed, ${failed} failed, ${skipped} skipped`);
 if (failed > 0) {

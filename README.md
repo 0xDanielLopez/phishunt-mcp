@@ -6,7 +6,7 @@ Exposes the public phishing-domains feed as MCP tools so AI agents can look up
 suspicious domains, list phishings by targeted brand, and list live detections by last verification.
 
 - **Endpoint**: `https://mcp.phishunt.io/` (HTTP JSON-RPC 2.0, POST)
-- **Protocol version**: 2025-11-25
+- **Protocol versions**: 2026-07-28 (stateless, `server/discover`) and, through the `initialize` handshake, 2025-11-25 and earlier
 - **Auth**: none (data is CC0)
 - **License (data)**: CC0-1.0 · **License (code)**: MIT
 
@@ -46,6 +46,19 @@ Add to your MCP client config:
 curl -sX POST https://mcp.phishunt.io/ \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","method":"tools/list","id":1}' | jq .
+```
+
+That call uses the older revisions, which need no extra headers. A 2026-07-28 request
+carries its version and capabilities in `params._meta`, repeated in headers:
+
+```bash
+curl -sX POST https://mcp.phishunt.io/ \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: tools/call' -H 'mcp-name: get_brand_metadata' \
+  -d '{"jsonrpc":"2.0","method":"tools/call","id":2,
+       "params":{"name":"get_brand_metadata","arguments":{"brand":"paypal"},
+                 "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                          "io.modelcontextprotocol/clientCapabilities":{}}}}' | jq .
 ```
 
 ## Secrets
